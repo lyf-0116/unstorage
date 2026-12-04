@@ -47,6 +47,18 @@ const storage = createStorage({
 Web Storage values are scoped to the browser origin. `sessionStorage` is additionally scoped to the current tab and is cleared when that tab's session ends.
 ::
 
+## TTL
+
+The local and session storage drivers accept `ttl` in seconds:
+
+```ts
+await storage.setItem("session:config", { theme: "dark" }, { ttl: 3600 });
+```
+
+Absolute expiry timestamps are kept in a reserved Web Storage index key (`__unstorage_ttl_index__`, prefixed by the driver `base`). This index is separate from item values and from the `key$` metadata written by `setMeta`.
+
+Expired items are removed lazily on `getItem`, `getItemRaw` (when backed by the same driver), and `hasItem`; `getKeys` filters expired items and the TTL index. A new driver instance using the same `storage` object reads the persisted deadlines.
+
 ## IndexedDB
 
 **Driver import:** `unstorage/drivers/indexeddb`

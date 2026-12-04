@@ -34,6 +34,6 @@ Pass a TTL in seconds when setting an item:
 await storage.setItem("session:1", { userId: 1 }, { ttl: 60 });
 ```
 
-The driver removes the item after the TTL expires. Calling `clear()` or `dispose()` also cancels pending expiration timers.
+The driver schedules proactive removal after the TTL expires and also compares the stored deadline on reads, `hasItem`, and `getKeys`, so an expired entry is never returned when a timer is delayed or lost. Calling `clear()` or `dispose()` cancels pending expiration timers and clears deadlines.
 
 Use this driver for tests, short-lived caches, and local defaults—not for durable or distributed data.

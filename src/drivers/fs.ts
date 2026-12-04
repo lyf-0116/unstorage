@@ -4,11 +4,13 @@ import type { FSWatcher, ChokidarOptions } from "chokidar";
 import {
   createError,
   createRequiredError,
+  normalizeKey,
   type DriverFactory,
   importLib,
   type LibImport,
   type DriverDependencies,
 } from "./utils/index.ts";
+import { FS_TTL_INDEX_FILE, TTLIndex, normalizeTTLExpiresAt } from "./utils/ttl.ts";
 import {
   readFile,
   writeFile,
@@ -18,6 +20,7 @@ import {
   ensuredir,
   isTmpFile,
 } from "./utils/node-fs.ts";
+import type { TransactionOptions } from "../types.ts";
 
 export interface FSStorageOptions {
   base?: string;
@@ -84,6 +87,16 @@ const driver: DriverFactory<FSStorageOptions> = (userOptions = {}) => {
     return resolved;
   };
 
+  const ttlIndexPath = join(base, FS_TTL_INDEX_FILE);
+  const ttlIndex = new TTLIndex({
+    readIndex: async () => (await readFile(ttlIndexPath, "utf8")) as string | null,
+    writeIndex: (value) => writeFile(ttlIndexPath, value, "utf8", true),
+  });
+  const expireTTLKey = async (key: string): Promise<void> => {
+    await fsp.unlink(r(key)).catch(() => {});
+    await ttlIndex.delete(key).catch(() => {});
+  };
+
   let _watcher: FSWatcher | undefined;
   const _unwatch = async () => {
     if (_watcher) {
@@ -97,14 +110,30 @@ const driver: DriverFactory<FSStorageOptions> = (userOptions = {}) => {
     options: userOptions,
     flags: {
       maxDepth: true,
+      ttl: true,
     },
-    hasItem(key) {
+    async hasItem(key) {
+      await ttlIndex.ensureLoaded();
+      if (ttlIndex.isExpired(key)) {
+        await expireTTLKey(key);
+        return false;
+      }
       return existsSync(r(key));
     },
-    getItem(key) {
+    async getItem(key) {
+      await ttlIndex.ensureLoaded();
+      if (ttlIndex.isExpired(key)) {
+        await expireTTLKey(key);
+        return null;
+      }
       return readFile(r(key), "utf8");
     },
-    getItemRaw(key) {
+    async getItemRaw(key) {
+      await ttlIndex.ensureLoaded();
+      if (ttlIndex.isExpired(key)) {
+        await expireTTLKey(key);
+        return null;
+      }
       return readFile(r(key));
     },
     async getMeta(key) {
@@ -113,32 +142,69 @@ const driver: DriverFactory<FSStorageOptions> = (userOptions = {}) => {
         .catch(() => ({}) as Stats);
       return { atime, mtime, size, birthtime, ctime };
     },
-    setItem(key, value) {
+    async setItem(key: string, value: string, opts: TransactionOptions = {}) {
       if (userOptions.readOnly) {
         return;
       }
-      return writeFile(r(key), value, "utf8", userOptions.atomic);
+      const expiresAt = normalizeTTLExpiresAt(opts?.ttl);
+      if (expiresAt !== undefined) {
+        await ttlIndex.ensureLoaded();
+        await ttlIndex.set(key, expiresAt);
+        await writeFile(r(key), value, "utf8", userOptions.atomic);
+        return;
+      }
+      await writeFile(r(key), value, "utf8", userOptions.atomic);
+      await ttlIndex.ensureLoaded();
+      await ttlIndex.delete(key);
     },
-    setItemRaw(key, value) {
+    async setItemRaw(key: string, value: any, opts: TransactionOptions = {}) {
       if (userOptions.readOnly) {
         return;
       }
-      return writeFile(r(key), value, undefined, userOptions.atomic);
+      const expiresAt = normalizeTTLExpiresAt(opts?.ttl);
+      if (expiresAt !== undefined) {
+        await ttlIndex.ensureLoaded();
+        await ttlIndex.set(key, expiresAt);
+        await writeFile(r(key), value, undefined, userOptions.atomic);
+        return;
+      }
+      await writeFile(r(key), value, undefined, userOptions.atomic);
+      await ttlIndex.ensureLoaded();
+      await ttlIndex.delete(key);
     },
-    removeItem(key) {
+    async removeItem(key) {
       if (userOptions.readOnly) {
         return;
       }
-      return unlink(r(key)) as Promise<void>;
+      await unlink(r(key));
+      await ttlIndex.ensureLoaded();
+      await ttlIndex.delete(key);
     },
-    getKeys(_base, topts) {
-      return readdirRecursive(r("."), ignore, topts?.maxDepth);
+    async getKeys(_base, topts) {
+      const rawKeys = await readdirRecursive(r("."), ignore, topts?.maxDepth);
+      await ttlIndex.ensureLoaded();
+      const keys: string[] = [];
+      await Promise.all(
+        rawKeys.map(async (rawKey) => {
+          if (rawKey === FS_TTL_INDEX_FILE) {
+            return;
+          }
+          const key = normalizeKey(rawKey);
+          if (ttlIndex.isExpired(key)) {
+            await expireTTLKey(key);
+            return;
+          }
+          keys.push(rawKey);
+        }),
+      );
+      return keys;
     },
     async clear() {
       if (userOptions.readOnly || userOptions.noClear) {
         return;
       }
       await rmRecursive(r("."));
+      ttlIndex.clear();
     },
     async dispose() {
       if (_watcher) {
@@ -164,7 +230,10 @@ const driver: DriverFactory<FSStorageOptions> = (userOptions = {}) => {
           watchOptions.ignored = [watchOptions.ignored];
         }
         // Never surface in-progress atomic writes as key events.
-        watchOptions.ignored.push(ignore, (path: string) => isTmpFile(path));
+        watchOptions.ignored.push(
+          ignore,
+          (path: string) => isTmpFile(path) || relative(base, path) === FS_TTL_INDEX_FILE,
+        );
         _watcher = watch(base, watchOptions)
           .on("ready", () => {
             resolve();
@@ -172,6 +241,9 @@ const driver: DriverFactory<FSStorageOptions> = (userOptions = {}) => {
           .on("error", reject)
           .on("all", (eventName, path) => {
             path = relative(base, path);
+            if (path === FS_TTL_INDEX_FILE) {
+              return;
+            }
             if (eventName === "change" || eventName === "add") {
               callback("update", path);
             } else if (eventName === "unlink") {

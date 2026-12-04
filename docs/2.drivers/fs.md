@@ -37,6 +37,18 @@ const storage = createStorage({
 - `watchOptions`: Additional [chokidar](https://github.com/paulmillr/chokidar) options.
 - `lib`: An imported `chokidar` module or a function that returns it.
 
+## TTL
+
+Pass `ttl` in seconds to `setItem`, `setItemRaw`, or `setItems`:
+
+```ts
+await storage.setItem("config:feature", { enabled: true }, { ttl: 3600 });
+```
+
+Both `fs` and `fs-lite` persist absolute expiry timestamps in `.unstorage-ttl.json` at the storage root. The value file keeps its original serialized or binary format, and TTL records are stored separately from the `key$` metadata used by `setMeta`.
+
+Expired entries are removed lazily when read with `getItem`, `getItemRaw`, or `hasItem`, and are omitted by `getKeys` (which also removes their files and index entries). A new driver instance on the same directory loads the persisted index, so expiry survives process restarts. The TTL index is replaced atomically; TTL records are written before the corresponding value so an interrupted write cannot leave a TTL-marked key without its deadline.
+
 ## Node.js Filesystem (Lite)
 
 This driver uses pure Node.js API without extra dependencies.

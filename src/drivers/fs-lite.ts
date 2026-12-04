@@ -1,7 +1,14 @@
-import { existsSync, promises as fsp, Stats } from "node:fs";
+import { existsSync, promises as fsp, type Stats } from "node:fs";
 import { resolve, join } from "node:path";
-import { createError, createRequiredError, type DriverFactory } from "./utils/index.ts";
+import {
+  createError,
+  createRequiredError,
+  normalizeKey,
+  type DriverFactory,
+} from "./utils/index.ts";
+import { FS_TTL_INDEX_FILE, TTLIndex, normalizeTTLExpiresAt } from "./utils/ttl.ts";
 import { readFile, writeFile, readdirRecursive, rmRecursive, unlink } from "./utils/node-fs.ts";
+import type { TransactionOptions } from "../types.ts";
 
 export interface FSStorageOptions {
   base?: string;
@@ -43,19 +50,45 @@ const driver: DriverFactory<FSStorageOptions> = (opts = {}) => {
     return resolved;
   };
 
+  const ttlIndexPath = join(base, FS_TTL_INDEX_FILE);
+  const ttlIndex = new TTLIndex({
+    readIndex: async () => (await readFile(ttlIndexPath, "utf8")) as string | null,
+    writeIndex: (value) => writeFile(ttlIndexPath, value, "utf8", true),
+  });
+  const expireTTLKey = async (key: string): Promise<void> => {
+    await fsp.unlink(r(key)).catch(() => {});
+    await ttlIndex.delete(key).catch(() => {});
+  };
+
   return {
     name: DRIVER_NAME,
     options: { ...opts, base },
     flags: {
       maxDepth: true,
+      ttl: true,
     },
-    hasItem(key) {
+    async hasItem(key) {
+      await ttlIndex.ensureLoaded();
+      if (ttlIndex.isExpired(key)) {
+        await expireTTLKey(key);
+        return false;
+      }
       return existsSync(r(key));
     },
-    getItem(key) {
+    async getItem(key) {
+      await ttlIndex.ensureLoaded();
+      if (ttlIndex.isExpired(key)) {
+        await expireTTLKey(key);
+        return null;
+      }
       return readFile(r(key), "utf8");
     },
-    getItemRaw(key) {
+    async getItemRaw(key) {
+      await ttlIndex.ensureLoaded();
+      if (ttlIndex.isExpired(key)) {
+        await expireTTLKey(key);
+        return null;
+      }
       return readFile(r(key));
     },
     async getMeta(key) {
@@ -64,32 +97,69 @@ const driver: DriverFactory<FSStorageOptions> = (opts = {}) => {
         .catch(() => ({}) as Stats);
       return { atime, mtime, size, birthtime, ctime };
     },
-    setItem(key, value) {
+    async setItem(key: string, value: string, options: TransactionOptions = {}) {
       if (opts.readOnly) {
         return;
       }
-      return writeFile(r(key), value, "utf8", opts.atomic);
+      const expiresAt = normalizeTTLExpiresAt(options.ttl);
+      if (expiresAt !== undefined) {
+        await ttlIndex.ensureLoaded();
+        await ttlIndex.set(key, expiresAt);
+        await writeFile(r(key), value, "utf8", opts.atomic);
+        return;
+      }
+      await writeFile(r(key), value, "utf8", opts.atomic);
+      await ttlIndex.ensureLoaded();
+      await ttlIndex.delete(key);
     },
-    setItemRaw(key, value) {
+    async setItemRaw(key: string, value: any, options: TransactionOptions = {}) {
       if (opts.readOnly) {
         return;
       }
-      return writeFile(r(key), value, undefined, opts.atomic);
+      const expiresAt = normalizeTTLExpiresAt(options.ttl);
+      if (expiresAt !== undefined) {
+        await ttlIndex.ensureLoaded();
+        await ttlIndex.set(key, expiresAt);
+        await writeFile(r(key), value, undefined, opts.atomic);
+        return;
+      }
+      await writeFile(r(key), value, undefined, opts.atomic);
+      await ttlIndex.ensureLoaded();
+      await ttlIndex.delete(key);
     },
-    removeItem(key) {
+    async removeItem(key) {
       if (opts.readOnly) {
         return;
       }
-      return unlink(r(key)) as Promise<void>;
+      await unlink(r(key));
+      await ttlIndex.ensureLoaded();
+      await ttlIndex.delete(key);
     },
-    getKeys(_base, topts) {
-      return readdirRecursive(r("."), opts.ignore, topts?.maxDepth);
+    async getKeys(_base, topts) {
+      const rawKeys = await readdirRecursive(r("."), opts.ignore, topts?.maxDepth);
+      await ttlIndex.ensureLoaded();
+      const keys: string[] = [];
+      await Promise.all(
+        rawKeys.map(async (rawKey) => {
+          if (rawKey === FS_TTL_INDEX_FILE) {
+            return;
+          }
+          const key = normalizeKey(rawKey);
+          if (ttlIndex.isExpired(key)) {
+            await expireTTLKey(key);
+            return;
+          }
+          keys.push(rawKey);
+        }),
+      );
+      return keys;
     },
     async clear() {
       if (opts.readOnly || opts.noClear) {
         return;
       }
       await rmRecursive(r("."));
+      ttlIndex.clear();
     },
   };
 };
