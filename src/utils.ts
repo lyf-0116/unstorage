@@ -107,6 +107,18 @@ export function normalizeKey(key?: string): string {
   if (!key) {
     return "";
   }
+  // Fast path for already normalized keys (the common case for storage keys).
+  // Avoids allocating and running the regular expressions below for every key.
+  if (
+    key.indexOf("?") === -1 &&
+    key.indexOf("/") === -1 &&
+    key.indexOf("\\") === -1 &&
+    key.charCodeAt(0) !== 58 /* : */ &&
+    key.charCodeAt(key.length - 1) !== 58 /* : */ &&
+    key.indexOf("::") === -1
+  ) {
+    return key;
+  }
   return key.split("?")[0]?.replace(/[/\\]/g, ":").replace(/:+/g, ":").replace(/^:|:$/g, "") || "";
 }
 

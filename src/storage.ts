@@ -179,6 +179,78 @@ export function createStorage<T extends StorageValue>(
       }));
   };
 
+  /**
+   * Mounts to query for a base.
+   *
+   * A base that is itself a mount point only targets that mount. Nested mounts own
+   * their subtree, so their keys must not leak into (or be cleared through) the
+   * exact mount. Arbitrary prefixes below a mount still query the parent driver and
+   * all mounted children.
+   */
+  const getQueryMounts = (base: string, includeParent: boolean) => {
+    if (base && context.mounts[base]) {
+      return [
+        {
+          relativeBase: undefined,
+          mountpoint: base,
+          driver: context.mounts[base]!,
+        },
+      ];
+    }
+    return getMounts(base, includeParent);
+  };
+
+  /** Whether a full storage key starts with one of the already handled mounts. */
+  const isMaskedKey = (key: string, maskedMounts: string[]) => {
+    for (const mountpoint of maskedMounts) {
+      if (key.startsWith(mountpoint)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  /** Whether a driver-relative key is under the normalized colon prefix. */
+  const isKeyInPrefix = (key: string, prefix: string) => {
+    if (!prefix) {
+      return true;
+    }
+    const normalizedKey = normalizeKey(key);
+    return normalizedKey.startsWith(prefix + ":");
+  };
+
+  /** Clear a whole mount, using its native `clear` when available. */
+  const clearMount = async (driver: Driver, opts: TransactionOptions) => {
+    if (driver.clear) {
+      return asyncCall(driver.clear, undefined, opts);
+    }
+    if (!driver.removeItem) {
+      return; // Readonly
+    }
+    const keys = await asyncCall(driver.getKeys, "", opts);
+    return Promise.all(keys.map((key) => asyncCall(driver.removeItem!, key, opts)));
+  };
+
+  /**
+   * Remove only driver-relative keys under `relativeBase`.
+   *
+   * Used for parent drivers and scoped descendant mounts, where a driver's native
+   * `clear` could otherwise clear unrelated keys from its root.
+   */
+  const clearPrefix = async (
+    driver: Driver,
+    relativeBase: string | undefined,
+    opts: TransactionOptions,
+  ) => {
+    if (!driver.removeItem) {
+      return; // Readonly
+    }
+    const prefix = normalizeKey(relativeBase);
+    const keys = await asyncCall(driver.getKeys, relativeBase || "", opts);
+    const matchingKeys = prefix ? keys.filter((key) => isKeyInPrefix(key, prefix)) : keys;
+    return Promise.all(matchingKeys.map((key) => asyncCall(driver.removeItem!, key, opts)));
+  };
+
   const onChange: WatchCallback = (event, key) => {
     if (!context.watching) {
       return;
@@ -470,51 +542,57 @@ export function createStorage<T extends StorageValue>(
     // Keys
     async getKeys(base, opts = {}) {
       base = normalizeBase(base);
-      const mounts = getMounts(base, true);
-      let maskedMounts: string[] = [];
+      const mounts = getQueryMounts(base, true);
+      let maskedMounts: string[] =
+        base && context.mounts[base]
+          ? context.mountpoints.filter(
+              (mountpoint) => mountpoint.length > base.length && mountpoint.startsWith(base),
+            )
+          : [];
       const allKeys: string[] = [];
-      let allMountsSupportMaxDepth = true;
+      const shouldFilterByDepth =
+        opts.maxDepth !== undefined && mounts.some((mount) => !mount.driver.flags?.maxDepth);
       for (const mount of mounts) {
-        if (!mount.driver.flags?.maxDepth) {
-          allMountsSupportMaxDepth = false;
-        }
         const rawKeys = await asyncCall(mount.driver.getKeys, mount.relativeBase, opts);
+        const mountpoint = mount.mountpoint;
         for (const key of rawKeys) {
-          const fullKey = mount.mountpoint + normalizeKey(key);
-          if (!maskedMounts.some((p) => fullKey.startsWith(p))) {
-            allKeys.push(fullKey);
+          const relativeKey = normalizeKey(key);
+          if (!relativeKey) {
+            continue;
           }
+          const fullKey = mountpoint + relativeKey;
+          if (maskedMounts.length > 0 && isMaskedKey(fullKey, maskedMounts)) {
+            continue;
+          }
+          if (
+            (shouldFilterByDepth && !filterKeyByDepth(fullKey, opts.maxDepth)) ||
+            !filterKeyByBase(fullKey, base)
+          ) {
+            continue;
+          }
+          allKeys.push(fullKey);
         }
 
         // When /mnt/foo is processed, any key in /mnt with /mnt/foo prefix should be masked
         // Using filter to improve performance. /mnt mask already covers /mnt/foo
-        maskedMounts = [
-          mount.mountpoint,
-          ...maskedMounts.filter((p) => !p.startsWith(mount.mountpoint)),
-        ];
+        maskedMounts = [mountpoint, ...maskedMounts.filter((p) => !p.startsWith(mountpoint))];
       }
-      const shouldFilterByDepth = opts.maxDepth !== undefined && !allMountsSupportMaxDepth;
-      return allKeys.filter(
-        (key) =>
-          (!shouldFilterByDepth || filterKeyByDepth(key, opts.maxDepth)) &&
-          filterKeyByBase(key, base),
-      );
+      return allKeys;
     },
     // Utils
     async clear(base, opts = {}) {
       base = normalizeBase(base);
+      if (!base) {
+        await Promise.all(getMounts(base, false).map((mount) => clearMount(mount.driver, opts)));
+        return;
+      }
+      if (context.mounts[base]) {
+        await clearMount(context.mounts[base]!, opts);
+        return;
+      }
+      // No exact mount: clear the prefix within every matching parent/child mount.
       await Promise.all(
-        getMounts(base, false).map(async (m) => {
-          if (m.driver.clear) {
-            return asyncCall(m.driver.clear, m.relativeBase, opts);
-          }
-          // Fallback to remove all keys if clear not implemented
-          if (m.driver.removeItem) {
-            const keys = await m.driver.getKeys(m.relativeBase || "", opts);
-            return Promise.all(keys.map((key) => m.driver.removeItem!(key, opts)));
-          }
-          // Readonly
-        }),
+        getMounts(base, true).map((mount) => clearPrefix(mount.driver, mount.relativeBase, opts)),
       );
     },
     async dispose() {
